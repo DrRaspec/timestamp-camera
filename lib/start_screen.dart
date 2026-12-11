@@ -54,6 +54,11 @@ class StartScreen extends GetView<StartController> {
                         : const Text('Allow camera & open'),
                   ),
                 ),
+                const SizedBox(height: 12),
+                OutlinedButton(
+                  onPressed: controller.openTextScan,
+                  child: const Text('Scan text'),
+                ),
               ],
             ),
           ),

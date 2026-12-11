@@ -2,6 +2,7 @@ import 'package:camera/camera.dart';
 import 'package:get/get.dart';
 
 import '../camera_screen.dart';
+import '../scan_text/capture_text_screen.dart';
 
 class StartController extends GetxController {
   final checking = false.obs;
@@ -29,6 +30,16 @@ class StartController extends GetxController {
         Get.snackbar('Done', '${shots.length} photo(s) captured',
             snackPosition: SnackPosition.BOTTOM);
       }
+    } finally {
+      _cameraOpen = false;
+    }
+  }
+
+  Future<void> openTextScan() async {
+    if (_cameraOpen) return;
+    _cameraOpen = true;
+    try {
+      await Get.to(() => const CaptureTextScreen());
     } finally {
       _cameraOpen = false;
     }
