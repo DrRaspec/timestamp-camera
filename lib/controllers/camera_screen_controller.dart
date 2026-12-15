@@ -5,6 +5,7 @@ import 'package:camera/camera.dart';
 import 'package:flutter/widgets.dart';
 import 'package:get/get.dart';
 
+import '../photo_camera.dart';
 import '../photo_stamp.dart';
 
 /// State for [CameraTestScreen]. Named to avoid clashing with the camera
@@ -37,6 +38,7 @@ class CameraScreenController extends GetxController
   Timer? _clock;
   bool _initializing = false;
   bool _inBackground = false;
+  bool _releasedWhileStarting = false;
 
   @override
   void onInit() {
@@ -46,6 +48,8 @@ class CameraScreenController extends GetxController
       final t = DateTime.now();
       if (t.minute != now.value.minute) now.value = t;
     });
+    // A camera kept alive from an earlier visit is shown without a spinner.
+    camera.value = PhotoCamera.instance.current;
     initCamera();
   }
 
@@ -53,13 +57,13 @@ class CameraScreenController extends GetxController
   void onClose() {
     WidgetsBinding.instance.removeObserver(this);
     _clock?.cancel();
-    _releaseCamera();
+    PhotoCamera.instance.pause(this);
     // Stops stamping other screens' photos and frees the stamper's bitmap.
     PhotoStamp.clear().ignore();
     super.onClose();
   }
 
-  // The camera must be released when the app leaves the foreground and
+  // [PhotoCamera] releases the camera when the app leaves the foreground. It is
   // re-created on return, otherwise the preview freezes or goes black.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
@@ -68,7 +72,10 @@ class CameraScreenController extends GetxController
       case AppLifecycleState.paused:
         if (_inBackground) return;
         _inBackground = true;
-        _releaseCamera();
+        // Remove it from the UI so CameraPreview never builds with a disposed
+        // controller.
+        camera.value = null;
+        _releasedWhileStarting = _initializing;
       case AppLifecycleState.resumed:
         if (!_inBackground) return;
         _inBackground = false;
@@ -83,58 +90,45 @@ class CameraScreenController extends GetxController
     if (_initializing || isClosed) return;
     _initializing = true;
     error.value = null;
-    CameraController? controller;
     try {
-      final cameras = await availableCameras();
-      final back = cameras.firstWhere(
-        (c) => c.lensDirection == CameraLensDirection.back,
-        orElse: () => cameras.first,
-      );
-
       await _applyStamp();
+      if (isClosed || _inBackground) return;
 
-      // veryHigh (1080p) matches the 16:9 preview and is much faster to
-      // capture and stamp than max (12MP).
-      controller = CameraController(
-        back,
-        ResolutionPreset.veryHigh,
-        enableAudio: false,
-      );
-      await controller.initialize();
+      final controller = await PhotoCamera.instance.start(this);
+      if (isClosed || _releasedWhileStarting) return;
       await controller.setFlashMode(flash.value);
 
       // The screen closed or the app went to the background meanwhile.
-      if (isClosed || _inBackground) {
-        await controller.dispose();
-        return;
-      }
+      if (isClosed || _releasedWhileStarting) return;
       camera.value = controller;
-    } on CameraException catch (e) {
-      await controller?.dispose();
-      final denied = e.code.startsWith('CameraAccessDenied');
-      error.value = denied
-          ? 'Camera permission denied.\nGrant it in Settings > Apps > this app > Permissions, then tap Retry.'
-          : '${e.code}: ${e.description}';
     } catch (e) {
-      await controller?.dispose();
-      error.value = e.toString();
+      // Closing or backgrounding releases the camera, so errors are expected.
+      if (isClosed || _releasedWhileStarting) return;
+      camera.value = null;
+      await PhotoCamera.instance.stop();
+      if (e is! CameraException) {
+        error.value = e.toString();
+      } else if (e.code.startsWith('CameraAccessDenied')) {
+        error.value =
+            'Camera permission denied.\nGrant it in Settings > Apps > this app > Permissions, then tap Retry.';
+      } else {
+        error.value = '${e.code}: ${e.description}';
+      }
     } finally {
       _initializing = false;
+      final restart = _releasedWhileStarting && !_inBackground;
+      _releasedWhileStarting = false;
+      // The app came back before this start had finished.
+      if (restart) initCamera();
     }
-  }
-
-  Future<void> _releaseCamera() async {
-    final controller = camera.value;
-    if (controller == null) return;
-    // Remove it from the UI first so CameraPreview never builds with a
-    // disposed controller.
-    camera.value = null;
-    await controller.dispose();
   }
 
   Future<void> takePhoto() async {
     final controller = camera.value;
-    if (controller == null || !controller.value.isInitialized || busy.value) {
+    if (controller == null ||
+        !controller.value.isInitialized ||
+        _initializing ||
+        busy.value) {
       return;
     }
     busy.value = true;
@@ -197,7 +191,7 @@ class CameraScreenController extends GetxController
 
   Future<void> cycleFlash() async {
     final controller = camera.value;
-    if (controller == null || busy.value) return;
+    if (controller == null || _initializing || busy.value) return;
     final next = switch (flash.value) {
       FlashMode.off => FlashMode.auto,
       FlashMode.auto => FlashMode.always,

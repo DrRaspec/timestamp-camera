@@ -2,6 +2,7 @@ import 'package:camera/camera.dart';
 import 'package:get/get.dart';
 
 import '../camera_screen.dart';
+import '../photo_camera.dart';
 import '../scan_text/camera_service.dart';
 import '../scan_text/capture_text_screen.dart';
 
@@ -42,6 +43,8 @@ class StartController extends GetxController {
     if (_cameraOpen) return;
     _cameraOpen = true;
     try {
+      // The photo screen keeps its camera alive; only one can be open at a time.
+      await PhotoCamera.instance.stop();
       await Get.to(() => const CaptureTextScreen());
     } finally {
       _cameraOpen = false;
