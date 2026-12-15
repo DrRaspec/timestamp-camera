@@ -8,13 +8,26 @@ import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart
 import 'package:permission_handler/permission_handler.dart';
 import 'camera_service.dart';
 
+/// Scans text live from the camera. If the live scan can't read it, the user
+/// can take a photo and the text is read from that instead.
+///
+/// Pops with the accepted text, or null when closed without a result.
 class CaptureTextScreen extends StatefulWidget {
   const CaptureTextScreen({
     super.key,
     this.scriptLanguage = TextRecognitionScript.latin,
+    this.candidateExtractor,
+    this.requiredStableMatches = 2,
   });
 
   final TextRecognitionScript scriptLanguage;
+
+  /// Picks the wanted part out of the recognized text, or returns null to
+  /// keep scanning. All text in the frame is used when omitted.
+  final ScanCandidateExtractor? candidateExtractor;
+
+  /// How many frames in a row must give the same text to accept it.
+  final int requiredStableMatches;
 
   @override
   State<CaptureTextScreen> createState() => _CaptureTextScreenState();
@@ -22,11 +35,15 @@ class CaptureTextScreen extends StatefulWidget {
 
 class _CaptureTextScreenState extends State<CaptureTextScreen>
     with WidgetsBindingObserver {
+  static const _scanDelay = Duration(milliseconds: 750);
+
   // A camera kept alive from an earlier visit is shown without a spinner.
   bool hasCameraPermission = CameraService.instance.cameraIsInitialized();
   late bool isInitializingCamera = !hasCameraPermission;
   bool _releasedInBackground = false;
   bool _isCapturing = false;
+  bool _isScanning = false;
+  Timer? _scanTimer;
   final _previewKey = GlobalKey();
   ui.Image? _frozenPreview;
   MemoryImage? _capturedImage;
@@ -49,6 +66,7 @@ class _CaptureTextScreenState extends State<CaptureTextScreen>
       case AppLifecycleState.hidden:
       case AppLifecycleState.paused:
         _releasedInBackground = true;
+        _scanTimer?.cancel();
         setState(() => isInitializingCamera = true);
       case AppLifecycleState.resumed:
         if (!_releasedInBackground) return;
@@ -76,6 +94,7 @@ class _CaptureTextScreenState extends State<CaptureTextScreen>
       await CameraService.instance.startCamera(this);
       // Show the preview as soon as the camera is initialized. Focus and
       // exposure configuration can finish while the user frames the text.
+      _scheduleScan();
     } catch (error) {
       if (mounted) {
         _cameraError = 'Could not start the camera. Please reopen this screen.';
@@ -88,13 +107,88 @@ class _CaptureTextScreenState extends State<CaptureTextScreen>
     }
   }
 
+  void _scheduleScan() {
+    _scanTimer?.cancel();
+    if (!mounted) return;
+    _scanTimer = Timer(_scanDelay, () => unawaited(_scan()));
+  }
+
+  /// False while a dialog is open or the screen is closing.
+  bool get _isOnTop => mounted && (ModalRoute.of(context)?.isCurrent ?? true);
+
+  bool get _canScan =>
+      _isOnTop &&
+      !_isCapturing &&
+      !_releasedInBackground &&
+      CameraService.instance.isOwnedBy(this) &&
+      CameraService.instance.cameraIsInitialized();
+
+  Future<void> _scan() async {
+    if (_isScanning || !_canScan) return;
+    _isScanning = true;
+    String? text;
+    var failed = false;
+    try {
+      await CameraService.instance.waitForCameraConfiguration();
+      if (!_canScan) return;
+      text = await CameraService.instance.scanImage(
+        script: widget.scriptLanguage,
+        candidateExtractor: widget.candidateExtractor,
+        requiredStableMatches: widget.requiredStableMatches,
+      );
+    } catch (error) {
+      debugPrint('Scan error: $error');
+      failed = true;
+    } finally {
+      _isScanning = false;
+    }
+
+    // A null text means the scan was cancelled, so it is not restarted here.
+    if (!_canScan) return;
+    if (failed) {
+      _scheduleScan();
+    } else if (text != null) {
+      await _showResult(text);
+      _scheduleScan();
+    }
+  }
+
+  /// Closes the screen with [text] if the user accepts it.
+  Future<void> _showResult(String? text) async {
+    final hasText = text != null && text.isNotEmpty;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(hasText ? 'Detected Text' : 'No Text Detected'),
+        content: SingleChildScrollView(
+          child: Text(hasText ? text : 'No text was detected in the image.'),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Scan again'),
+          ),
+          if (hasText)
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text('OK'),
+            ),
+        ],
+      ),
+    );
+    if (!mounted || accepted != true || !_isOnTop) return;
+    Navigator.of(context).pop<String>(text);
+  }
+
   Future<void> captureImage() async {
     if (!mounted || _isCapturing) return;
+    _scanTimer?.cancel();
     setState(() => _isCapturing = true);
     ui.Image? frozenPreview;
     try {
       // The preview may still be resuming right after the screen opens.
       await _initialization;
+      await CameraService.instance.cancelScanning();
       await WidgetsBinding.instance.endOfFrame;
       if (!mounted) return;
       final boundary =
@@ -110,6 +204,7 @@ class _CaptureTextScreenState extends State<CaptureTextScreen>
       if (!mounted) return;
       final detectedText = await CameraService.instance.captureImage(
         script: widget.scriptLanguage,
+        candidateExtractor: widget.candidateExtractor,
         onImageCaptured: (bytes) async {
           if (!mounted) return;
           final photo = MemoryImage(bytes);
@@ -120,25 +215,8 @@ class _CaptureTextScreenState extends State<CaptureTextScreen>
           if (mounted) await WidgetsBinding.instance.endOfFrame;
         },
       );
-      if (!mounted) return;
-      final hasText = detectedText != null && detectedText.isNotEmpty;
-      await showDialog<void>(
-        context: context,
-        builder: (dialogContext) => AlertDialog(
-          title: Text(hasText ? 'Detected Text' : 'No Text Detected'),
-          content: SingleChildScrollView(
-            child: Text(
-              hasText ? detectedText : 'No text was detected in the image.',
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop(),
-              child: const Text('OK'),
-            ),
-          ],
-        ),
-      );
+      if (!_isOnTop) return;
+      await _showResult(detectedText);
     } catch (error) {
       debugPrint('Capture error: $error');
       if (mounted) {
@@ -169,6 +247,7 @@ class _CaptureTextScreenState extends State<CaptureTextScreen>
               _frozenPreview = null;
               _isCapturing = false;
             });
+            _scheduleScan();
           }
         }
       }
@@ -180,6 +259,7 @@ class _CaptureTextScreenState extends State<CaptureTextScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _scanTimer?.cancel();
     unawaited(pauseCamera());
     super.dispose();
   }
@@ -260,7 +340,7 @@ class _CaptureTextScreenState extends State<CaptureTextScreen>
                                   : () {
                                       _captureOperation = captureImage();
                                     },
-                              tooltip: 'Capture image and scan text',
+                              tooltip: 'Take a photo and read its text',
                               child: _isCapturing
                                   ? const SizedBox.square(
                                       dimension: 28,

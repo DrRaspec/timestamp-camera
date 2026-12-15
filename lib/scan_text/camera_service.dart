@@ -127,9 +127,14 @@ class CameraService with WidgetsBindingObserver {
     return _enqueue(_startCamera);
   }
 
+  /// Whether [owner] is still the screen using the camera.
+  bool isOwnedBy(Object owner) => identical(_owner, owner);
+
   Future<void> _startCamera() async {
     if (cameraIsInitialized()) {
       try {
+        // A screen that is still closing may have left a scan running.
+        await cancelScanning();
         await controller!.resumePreview();
         return;
       } on CameraException catch (error) {
