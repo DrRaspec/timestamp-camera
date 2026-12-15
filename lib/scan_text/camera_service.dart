@@ -11,7 +11,7 @@ import '../photo_stamp.dart';
 
 typedef ScanCandidateExtractor = String? Function(String recognizedText);
 
-class CameraService {
+class CameraService with WidgetsBindingObserver {
   CameraService._();
   static final CameraService instance = CameraService._();
 
@@ -21,7 +21,23 @@ class CameraService {
 
   bool _isProcessing = false;
   _ScanSession? _activeScan;
-  Future<void>? _stopOperation;
+  Future<void>? _captureOperation;
+
+  /// The screen currently showing the camera.
+  Object? _owner;
+
+  /// How long an unused camera is kept alive for an instant reopen.
+  static const Duration _idleTimeout = Duration(minutes: 1);
+  Timer? _idleTimer;
+
+  /// Start, pause and stop run one at a time, in the order they were called.
+  Future<void> _lifecycleQueue = Future<void>.value();
+
+  Future<void> _enqueue(Future<void> Function() operation) {
+    final result = _lifecycleQueue.then((_) => operation());
+    _lifecycleQueue = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
 
   static final RegExp _whitespacePattern = RegExp(r'\s+');
 
@@ -34,8 +50,54 @@ class CameraService {
     );
   }
 
+  bool _observingLifecycle = false;
+
   Future<void> initialize() async {
     _cameras = await availableCameras();
+    if (!_observingLifecycle) {
+      WidgetsBinding.instance.addObserver(this);
+      _observingLifecycle = true;
+    }
+  }
+
+  // The camera is kept alive between screen visits; release it when the app
+  // leaves the foreground so it is not held in the background.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      unawaited(stopCamera());
+    }
+  }
+
+  /// Pauses the preview but keeps the controller alive, so the next
+  /// [startCamera] only has to resume it. Ignored when another screen has
+  /// taken over the camera since [owner] started it.
+  Future<void> pause(Object owner) => _enqueue(() async {
+    if (!identical(_owner, owner)) return;
+    _owner = null;
+    await _captureOperation;
+    await cancelScanning();
+    await waitForCameraConfiguration();
+    if (!cameraIsInitialized()) return;
+    try {
+      await controller!.pausePreview();
+    } on CameraException catch (error) {
+      debugPrint('Could not pause preview: ${error.description}');
+    }
+    // A screen may have reopened the camera while it was being paused.
+    if (_owner == null) _startIdleTimer();
+  });
+
+  void _startIdleTimer() {
+    _idleTimer?.cancel();
+    _idleTimer = Timer(_idleTimeout, () {
+      unawaited(
+        _enqueue(() async {
+          if (_owner == null) await _stopCamera();
+        }),
+      );
+    });
   }
 
   Future<void>? _cameraConfiguration;
@@ -59,10 +121,22 @@ class CameraService {
     }
   }
 
-  Future<void> startCamera() async {
-    await _stopOperation;
+  Future<void> startCamera(Object owner) {
+    _owner = owner;
+    _idleTimer?.cancel();
+    return _enqueue(_startCamera);
+  }
 
-    if (cameraIsInitialized()) return;
+  Future<void> _startCamera() async {
+    if (cameraIsInitialized()) {
+      try {
+        await controller!.resumePreview();
+        return;
+      } on CameraException catch (error) {
+        debugPrint('Could not resume preview: ${error.description}');
+        await _stopCamera();
+      }
+    }
 
     if (_cameras.isEmpty) {
       throw Exception('No cameras available');
@@ -73,7 +147,7 @@ class CameraService {
       orElse: () => _cameras.first,
     );
 
-    controller = CameraController(
+    final cameraController = CameraController(
       selectedCamera,
       ResolutionPreset.high,
       enableAudio: false,
@@ -85,9 +159,15 @@ class CameraService {
           : ImageFormatGroup.bgra8888,
     );
 
-    await controller!.initialize();
+    try {
+      await cameraController.initialize();
+    } catch (_) {
+      await cameraController.dispose();
+      rethrow;
+    }
 
-    _cameraConfiguration = _configureCamera(controller!);
+    controller = cameraController;
+    _cameraConfiguration = _configureCamera(cameraController);
   }
 
   Future<String?> scanImage({
@@ -227,6 +307,26 @@ class CameraService {
     TextRecognitionScript script = TextRecognitionScript.latin,
     ScanCandidateExtractor? candidateExtractor,
     Future<void> Function(Uint8List bytes)? onImageCaptured,
+  }) {
+    final operation = _captureImage(
+      script: script,
+      candidateExtractor: candidateExtractor,
+      onImageCaptured: onImageCaptured,
+    );
+    // Tracked so [_stopCamera] never closes the controller or recognizers
+    // while a capture is still using them.
+    final tracked = operation.then<void>((_) {}, onError: (Object _) {});
+    _captureOperation = tracked;
+    tracked.whenComplete(() {
+      if (identical(_captureOperation, tracked)) _captureOperation = null;
+    });
+    return operation;
+  }
+
+  Future<String?> _captureImage({
+    required TextRecognitionScript script,
+    ScanCandidateExtractor? candidateExtractor,
+    Future<void> Function(Uint8List bytes)? onImageCaptured,
   }) async {
     await cancelScanning();
     await waitForCameraConfiguration();
@@ -238,7 +338,6 @@ class CameraService {
     // No stamp on scan photos: it would be drawn into the text being read.
     await PhotoStamp.clear();
     final image = await controller!.takePicture();
-    TextRecognizer? recognizer;
     try {
       // The patched camera plugin returns the path while the file is still
       // being written in the background.
@@ -262,8 +361,7 @@ class CameraService {
       }
 
       final inputImage = InputImage.fromFilePath(image.path);
-      recognizer = TextRecognizer(script: script);
-      final result = await recognizer.processImage(inputImage);
+      final result = await _getRecognizer(script).processImage(inputImage);
       final scanArea = Rect.fromCenter(
         center: Offset(imageSize.width / 2, imageSize.height / 2),
         width: imageSize.width * 0.80,
@@ -277,13 +375,9 @@ class CameraService {
       return _extractCandidate(text, candidateExtractor);
     } finally {
       try {
-        await recognizer?.close();
-      } finally {
-        try {
-          await File(image.path).delete();
-        } on FileSystemException catch (error) {
-          debugPrint('Could not delete temporary capture: $error');
-        }
+        await File(image.path).delete();
+      } on FileSystemException catch (error) {
+        debugPrint('Could not delete temporary capture: $error');
       }
     }
   }
@@ -302,31 +396,23 @@ class CameraService {
     return candidate.isEmpty ? null : candidate;
   }
 
-  Future<void> stopCamera() {
-    final existingOperation = _stopOperation;
-    if (existingOperation != null) return existingOperation;
-
-    late final Future<void> operation;
-    operation = _stopCamera().whenComplete(() {
-      if (identical(_stopOperation, operation)) {
-        _stopOperation = null;
-      }
-    });
-    _stopOperation = operation;
-    return operation;
-  }
+  /// Fully releases the camera. Required before anything else opens one.
+  Future<void> stopCamera() => _enqueue(_stopCamera);
 
   Future<void> _stopCamera() async {
+    _idleTimer?.cancel();
+    await _captureOperation;
     await cancelScanning();
     await waitForCameraConfiguration();
     _cameraConfiguration = null;
 
-    if (controller?.value.isStreamingImages ?? false) {
-      await controller!.stopImageStream();
-    }
-
-    await controller?.dispose();
+    // Cleared first so the UI never builds a preview of a disposed controller.
+    final cameraController = controller;
     controller = null;
+    if (cameraController?.value.isStreamingImages ?? false) {
+      await cameraController!.stopImageStream();
+    }
+    await cameraController?.dispose();
 
     for (final recognizer in _recognizers.values) {
       await recognizer.close();

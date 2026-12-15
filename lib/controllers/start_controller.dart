@@ -2,6 +2,7 @@ import 'package:camera/camera.dart';
 import 'package:get/get.dart';
 
 import '../camera_screen.dart';
+import '../scan_text/camera_service.dart';
 import '../scan_text/capture_text_screen.dart';
 
 class StartController extends GetxController {
@@ -18,6 +19,8 @@ class StartController extends GetxController {
     checking.value = true;
     message.value = null;
     try {
+      // Text scan keeps its camera alive; only one can be open at a time.
+      await CameraService.instance.stopCamera();
       if (!_permissionGranted && !await _requestPermission()) return;
     } finally {
       checking.value = false;

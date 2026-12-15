@@ -20,35 +20,60 @@ class CaptureTextScreen extends StatefulWidget {
   State<CaptureTextScreen> createState() => _CaptureTextScreenState();
 }
 
-class _CaptureTextScreenState extends State<CaptureTextScreen> {
-  bool hasCameraPermission = false;
-  bool isInitializingCamera = true;
+class _CaptureTextScreenState extends State<CaptureTextScreen>
+    with WidgetsBindingObserver {
+  // A camera kept alive from an earlier visit is shown without a spinner.
+  bool hasCameraPermission = CameraService.instance.cameraIsInitialized();
+  late bool isInitializingCamera = !hasCameraPermission;
+  bool _releasedInBackground = false;
   bool _isCapturing = false;
   final _previewKey = GlobalKey();
   ui.Image? _frozenPreview;
   MemoryImage? _capturedImage;
   String? _cameraError;
-  late final Future<void> _initialization;
+  late Future<void> _initialization;
   Future<void>? _captureOperation;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initialization = startCamera();
   }
 
+  // The service releases the camera when the app is backgrounded; bring it
+  // back when returning to this screen.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.paused:
+        _releasedInBackground = true;
+        setState(() => isInitializingCamera = true);
+      case AppLifecycleState.resumed:
+        if (!_releasedInBackground) return;
+        _releasedInBackground = false;
+        _initialization = _initialization.then((_) => startCamera());
+      default:
+        break;
+    }
+  }
+
   Future<void> startCamera() async {
+    _cameraError = null;
     try {
-      final status = await Permission.camera.request();
-      if (!mounted) return;
-      hasCameraPermission = status == PermissionStatus.granted;
-      if (!hasCameraPermission) return;
+      if (!CameraService.instance.cameraIsInitialized()) {
+        final status = await Permission.camera.request();
+        if (!mounted) return;
+        hasCameraPermission = status == PermissionStatus.granted;
+        if (!hasCameraPermission) return;
+      }
 
       if (!CameraService.instance.hasInitialize()) {
         await CameraService.instance.initialize();
       }
       if (!mounted) return;
-      await CameraService.instance.startCamera();
+      await CameraService.instance.startCamera(this);
       // Show the preview as soon as the camera is initialized. Focus and
       // exposure configuration can finish while the user frames the text.
     } catch (error) {
@@ -68,6 +93,8 @@ class _CaptureTextScreenState extends State<CaptureTextScreen> {
     setState(() => _isCapturing = true);
     ui.Image? frozenPreview;
     try {
+      // The preview may still be resuming right after the screen opens.
+      await _initialization;
       await WidgetsBinding.instance.endOfFrame;
       if (!mounted) return;
       final boundary =
@@ -152,15 +179,17 @@ class _CaptureTextScreenState extends State<CaptureTextScreen> {
 
   @override
   void dispose() {
-    unawaited(stopCamera());
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(pauseCamera());
     super.dispose();
   }
 
-  Future<void> stopCamera() async {
-    // Let initialization and any capture finish before disposing their camera.
+  Future<void> pauseCamera() async {
+    // Let initialization and any capture finish, then keep the camera alive
+    // with a paused preview so reopening the screen is instant.
     await _initialization;
     await _captureOperation;
-    await CameraService.instance.stopCamera();
+    await CameraService.instance.pause(this);
   }
 
   @override
